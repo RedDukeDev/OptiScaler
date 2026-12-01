@@ -94,26 +94,13 @@ void RuntimeLog(void*, int level, const char* message)
     }
 }
 
-// What a game gets when it names no preset is what NVIDIA's own DLSS gives it: K (the first transformer) for DLAA,
-// Quality and Balanced, M (DLSS 4.5's second one) for Performance, L for Ultra Performance. Measured here at each
-// mode's own resolution to 2560x1440 (ms a frame): K 6.2 to 5.7 and M 26.8 to 5.4 at DLAA down to Ultra Performance,
-// L 91 to 10: M costs as many pixels as it is given, so it is for the modes that render few.
-constexpr int kPresetK = 11, kPresetL = 12, kPresetM = 13;
+// A game that names no preset gets K (the first transformer) at every quality mode, as with d4r. M and L (DLSS 4.5)
+// are there for whoever asks: the game, the menu or the configuration file. Measured here at each mode's own
+// resolution to 2560x1440 (ms a frame): K 6.2 to 5.7 and M 26.8 to 5.4 at DLAA down to Ultra Performance, L 91 to 10.
+constexpr int kPresetK = 11, kPresetM = 13;
+constexpr int kDefaultPreset = kPresetK;
 // What "Latest" means in the menu: the newest model there is.
-constexpr int kDefaultPreset = kPresetM;
-
-int DefaultPresetFor(int quality)
-{
-    switch (quality)
-    {
-    case NVSDK_NGX_PerfQuality_Value_MaxPerf:
-        return kPresetM;
-    case NVSDK_NGX_PerfQuality_Value_UltraPerformance:
-        return kPresetL;
-    default:
-        return kPresetK;
-    }
-}
+constexpr int kLatestPreset = kPresetM;
 
 // The preset a game asked for at this quality (NVIDIA's perf/quality value), 0 when it did not.
 int RequestedPreset(NVSDK_NGX_Parameter* parameters, int quality)
@@ -194,12 +181,12 @@ std::optional<uint32_t> MenuPreset(int quality)
 int Valid(uint32_t preset)
 {
     if (preset == NV_PRESET_LATEST)
-        return kDefaultPreset;
+        return kLatestPreset;
 
     return preset >= 1 && preset <= 15 ? (int) preset : 0;
 }
 
-// The render preset for this quality, in this order: the menu's, the configuration file's, the game's hint, NVIDIA's default.
+// The render preset for this quality, in this order: the menu's, the configuration file's, the game's hint, K.
 int PresetFor(NVSDK_NGX_Parameter* parameters, int quality)
 {
     if (const auto chosen = MenuPreset(quality); chosen.has_value())
@@ -207,10 +194,11 @@ int PresetFor(NVSDK_NGX_Parameter* parameters, int quality)
             return preset;
 
     if (Config::Instance()->ZludaDlssPreset.has_value())
-        return Config::Instance()->ZludaDlssPreset.value();
+        if (const int preset = Valid((unsigned int) Config::Instance()->ZludaDlssPreset.value()); preset != 0)
+            return preset;
 
     const int requested = Valid((unsigned int) RequestedPreset(parameters, quality));
-    return requested == 0 ? DefaultPresetFor(quality) : requested;
+    return requested == 0 ? kDefaultPreset : requested;
 }
 
 // Ray reconstruction has two presets: D and E. Left alone, the library uses a default of its own that is neither (the
