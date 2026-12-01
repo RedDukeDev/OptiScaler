@@ -6,7 +6,7 @@
 #include "Config.h"
 #include "resource.h"
 #include "NVNGX_Parameter.h"
-#include <proxies/NVNGX_Proxy.h>
+#include <proxies/Nvngx_Proxy.h>
 
 #include <proxies/KernelBase_Proxy.h>
 
@@ -502,6 +502,7 @@ void HookFSR2Dx11ExeInputs()
     }
     else
     {
-        State::Instance().fsrHooks = o_ffxFsr2ContextCreate_Dx11 != nullptr;
+        if (o_ffxFsr2ContextCreate_Dx11 != nullptr)
+            State::Instance().fsrHooks = true;
     }
 }

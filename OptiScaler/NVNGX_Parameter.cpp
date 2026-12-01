@@ -9,6 +9,7 @@
 #include <framegen/nvngx/Nvngx_FG.h>
 #include <zluda/DlssZ.h>
 #include <nr/NeuralRendering.h>
+#include <upscalers/nvngx/Nvngx_RR.h>
 
 /// @brief Calculates the resolution scaling ratio override based on the provided quality level and current
 /// configuration.
@@ -859,6 +860,9 @@ void InitNGXParameters(NVSDK_NGX_Parameter* InParams, API api)
             InParams->Set("FrameGeneration.MinDriverVersionMajor", 0);
         }
     }
+
+    // Ray reconstruction is available when it doesn't run on NVIDIA's DLSSD
+    Nvngx_RR::PopulateParameters(InParams, api);
 }
 
 NVNGX_Parameters* GetNGXParameters(API api, bool isPersistent)

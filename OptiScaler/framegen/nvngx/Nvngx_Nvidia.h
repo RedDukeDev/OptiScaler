@@ -1,5 +1,5 @@
 #pragma once
-#include "Nvngx_DllProxy.h"
+#include <proxies/Nvngx_DllProxy.h>
 
 // NVIDIA's own frame generation (nvngx_dlssg.dll) on a GPU that is not NVIDIA's. The library refuses to be driven
 // except from a module called nvngx.dll, so it is loaded through the dlss5nr NGX host, which makes the calls; its

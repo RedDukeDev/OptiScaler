@@ -4,6 +4,7 @@
 #include <proxies/FfxApi_Proxy.h>
 #include "FFXFeature_Dx12.h"
 #include <misc/DeferredRelease.h>
+#include <fsr4/FSR4Models.h>
 #include "MathUtils.h"
 
 using namespace OptiMath;
@@ -122,6 +123,8 @@ bool FFXFeatureDx12::EvaluateInternal(ID3D12GraphicsCommandList* InCommandList, 
                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         }
 
+        paramColor = SubrectInput(InCommandList, paramColor, SubrectSlot::Color);
+        paramColor = ClampColorInput(InCommandList, paramColor);
         params.color = ffxApiGetResourceDX12(paramColor, FFX_API_RESOURCE_STATE_COMPUTE_READ);
     }
     else
@@ -151,6 +154,7 @@ bool FFXFeatureDx12::EvaluateInternal(ID3D12GraphicsCommandList* InCommandList, 
                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         }
 
+        paramVelocity = SubrectInput(InCommandList, paramVelocity, SubrectSlot::MV);
         params.motionVectors = ffxApiGetResourceDX12(paramVelocity, FFX_API_RESOURCE_STATE_COMPUTE_READ);
     }
     else
@@ -187,6 +191,7 @@ bool FFXFeatureDx12::EvaluateInternal(ID3D12GraphicsCommandList* InCommandList, 
             ForwardBarrier(InCommandList, paramDepth, (D3D12_RESOURCE_STATES) barrier.value(),
                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
+        paramDepth = SubrectInput(InCommandList, paramDepth, SubrectSlot::Depth);
         params.depth = ffxApiGetResourceDX12(paramDepth, FFX_API_RESOURCE_STATE_COMPUTE_READ);
     }
     else
@@ -241,6 +246,10 @@ bool FFXFeatureDx12::EvaluateInternal(ID3D12GraphicsCommandList* InCommandList, 
         NVSDK_NGX_Result_Success)
         InParameters->Get(NVSDK_NGX_Parameter_DLSS_Input_Bias_Current_Color_Mask, (void**) &paramReactiveMask2);
 
+    // Integer masks can't be read as float, like the game didn't pass them
+    paramReactiveMask = MaskInput(paramReactiveMask);
+    paramReactiveMask2 = MaskInput(paramReactiveMask2);
+
     if (!Config::Instance()->DisableReactiveMask.value_or(paramReactiveMask == nullptr &&
                                                           paramReactiveMask2 == nullptr))
     {
@@ -271,6 +280,8 @@ bool FFXFeatureDx12::EvaluateInternal(ID3D12GraphicsCommandList* InCommandList, 
                 if (std::optional<int32_t> barrier = Config::Instance()->MaskResourceBarrier; barrier.has_value())
                     ForwardBarrier(InCommandList, paramReactiveMask2, (D3D12_RESOURCE_STATES) barrier.value(),
                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+                paramReactiveMask2 = SubrectInput(InCommandList, paramReactiveMask2, SubrectSlot::Mask);
 
                 if (paramTransparency == nullptr && Config::Instance()->FsrUseMaskForTransparency.value_or_default())
                     params.transparencyAndComposition =
@@ -507,6 +518,34 @@ bool FFXFeatureDx12::EvaluateInternal(ID3D12GraphicsCommandList* InCommandList, 
     return true;
 }
 
+ID3D12Resource* FFXFeatureDx12::ClampColorInput(ID3D12GraphicsCommandList* InCommandList, ID3D12Resource* InColor)
+{
+    if (Version().major < 4 || !ColorClamp_Dx12::NeedsClamp(InColor->GetDesc().Format))
+        return InColor;
+
+    // Only FP8 is known to handle +Inf, an unknown model gets the clamp too
+    if (FSR4Models::ActiveModel(_upscalerModule) == FSR4Model::FP8)
+        return InColor;
+
+    if (_colorClamp == nullptr)
+        _colorClamp = std::make_unique<ColorClamp_Dx12>("ColorClamp", Device);
+
+    if (!_colorClamp->IsInit() ||
+        !_colorClamp->CreateBufferResource(Device, InColor, D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+    {
+        return InColor;
+    }
+
+    _colorClamp->SetBufferState(InCommandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    if (!_colorClamp->Dispatch(InCommandList, InColor))
+        return InColor;
+
+    _colorClamp->SetBufferState(InCommandList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+    return _colorClamp->Buffer();
+}
+
 bool FFXFeatureDx12::InitFFX(const NVSDK_NGX_Parameter* InParameters)
 {
     LOG_FUNC();
@@ -555,6 +594,9 @@ bool FFXFeatureDx12::InitFFX(const NVSDK_NGX_Parameter* InParameters)
         override.header.type = FFX_API_DESC_TYPE_OVERRIDE_VERSION;
         override.versionId = versions.ids[upscalerIndex.value_or_default()];
         backendDesc.header.pNext = &override.header;
+
+        _upscalerModule =
+            _customUpscaler != nullptr ? _customUpscaler->module.dll : FfxApiProxy::UpscalerModule(override.versionId);
 
         // FSR4's own auto exposure reads the whole color texture instead of just renderSize. On UE the padding
         // outside the view can hold garbage that makes it think the scene is very bright and black out the frame.

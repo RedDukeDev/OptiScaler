@@ -247,15 +247,15 @@ void Nvngx_Nvidia::LoadLibraries()
 #undef BIND_STAND
 
     // The host's own imports are beside it.
-    dll = LoadLibraryExW(hostPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-    if (dll == nullptr)
+    ngx.dll = LoadLibraryExW(hostPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    if (ngx.dll == nullptr)
     {
         LOG_ERROR("The dlss5nr NGX host could not be loaded ({})", GetLastError());
         return;
     }
 
 #define BIND(field, name)                                                                                              \
-    host.field = (decltype(host.field)) GetProcAddress(dll, name);                                                     \
+    host.field = (decltype(host.field)) GetProcAddress(ngx.dll, name);                                                     \
     if (host.field == nullptr)                                                                                         \
     {                                                                                                                  \
         LOG_ERROR("The dlss5nr NGX host does not export " name " (an older host?)");                                   \
@@ -279,16 +279,16 @@ void Nvngx_Nvidia::LoadLibraries()
         return;
     }
 
-    _DLSSG_D3D12_Init = Init;
-    _DLSSG_D3D12_Init_Ext = Init_Ext;
-    _DLSSG_D3D12_Shutdown = Shutdown;
-    _DLSSG_D3D12_Shutdown1 = Shutdown1;
-    _DLSSG_D3D12_GetScratchBufferSize = Scratch;
-    _DLSSG_D3D12_CreateFeature = Create;
-    _DLSSG_D3D12_ReleaseFeature = Release;
-    _DLSSG_D3D12_GetFeatureRequirements = Requirements;
-    _DLSSG_D3D12_EvaluateFeature = Evaluate;
-    _DLSSG_D3D12_PopulateParameters_Impl = Populate;
+    ngx.D3D12_Init = Init;
+    ngx.D3D12_Init_Ext = Init_Ext;
+    ngx.D3D12_Shutdown = Shutdown;
+    ngx.D3D12_Shutdown1 = Shutdown1;
+    ngx.D3D12_GetScratchBufferSize = Scratch;
+    ngx.D3D12_CreateFeature = Create;
+    ngx.D3D12_ReleaseFeature = Release;
+    ngx.D3D12_GetFeatureRequirements = Requirements;
+    ngx.D3D12_EvaluateFeature = Evaluate;
+    ngx.D3D12_PopulateParameters_Impl = Populate;
 
     LOG_INFO("NVIDIA frame generation loaded from {} through the dlss5nr NGX host",
              wstring_to_string(library.wstring()));

@@ -73,6 +73,7 @@ class IFGFeature
     UINT64 _frameCount = 0;
     bool _allowLowerFrameId = false;
     UINT64 _lastDispatchedFrame = 0;
+    UINT64 _presentFrame = 0; // The frame the next present shows, from inputs that know it, 0 = unknown
     UINT64 _lastFGFrame = 0;
     bool _waitingNewFrameData = false;
     int _framesToInterpolate = -1;
@@ -98,6 +99,20 @@ class IFGFeature
     bool _reprojectionActive = false;
 
     bool CheckForRealObject(std::string functionName, IUnknown* pObject, IUnknown** ppRealObject);
+
+    // Swaps an owned Streamline proxy for an owned reference to its real object, the proxy is released
+    template <typename T> void ReplaceWithRealObject(std::string functionName, T*& pObject)
+    {
+        IUnknown* real = nullptr;
+        if (!CheckForRealObject(functionName, pObject, &real))
+            return;
+
+        // CheckForRealObject's pointer is borrowed from the proxy
+        real->AddRef();
+        pObject->Release();
+        pObject = (T*) real;
+    }
+
     int GetDispatchIndex(UINT64& willDispatchFrame);
     UINT64 NextDispatchFrame();
 
@@ -140,8 +155,11 @@ class IFGFeature
     void SetExecuted(int index = -1);
     bool WaitingExecution(int index = -1);
 
+    // Also true while it waits for the game to send frame data again, like in menus
     bool IsActive();
     bool IsPaused();
+    // Generating frames right now, for showing the FG state
+    bool IsGenerating();
     bool IsDispatched();
     bool IsLowResMV();
     bool IsAsync();
@@ -151,6 +169,7 @@ class IFGFeature
     bool IsInfiniteDepth();
 
     void SetFrameCount(UINT64 frameId);
+    void SetPresentFrame(UINT64 frame);
     void SetJitter(float x, float y, int index = -1);
     void SetMVScale(float x, float y, int index = -1);
     void SetCameraValues(float nearValue, float farValue, float vFov, float aspectRatio, float meterFactor = 0.0f,

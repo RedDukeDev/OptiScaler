@@ -16,7 +16,7 @@
 #include <proxies/XeFG_Proxy.h>
 #include <proxies/XeLL_Proxy.h>
 #include <inputs/FG/XeFG_Inputs_Dx12.h>
-#include <proxies/NVNGX_Proxy.h>
+#include <proxies/Nvngx_Proxy.h>
 #include <proxies/FfxApi_Proxy.h>
 
 #include <inputs/FSR2_Dx12.h>
@@ -37,6 +37,37 @@
 #include <low_latency/input/input_uell.h>
 
 // #define LOG_LIB_OPERATIONS
+
+namespace
+{
+bool IsInSystemDirectory(const std::filesystem::path& path)
+{
+    static const std::wstring sysDir = []
+    {
+        wchar_t buffer[MAX_PATH] {};
+        GetSystemDirectoryW(buffer, MAX_PATH);
+        auto dir = std::filesystem::path(buffer).lexically_normal().wstring();
+        to_lower_in_place(dir);
+        return dir;
+    }();
+
+    if (!path.has_parent_path())
+        return false;
+
+    auto dir = path.parent_path().lexically_normal().wstring();
+    to_lower_in_place(dir);
+    return dir == sysDir;
+}
+
+bool IsSystemModule(HMODULE module)
+{
+    wchar_t modulePath[MAX_PATH] {};
+    if (module == nullptr || GetModuleFileNameW(module, modulePath, MAX_PATH) == 0)
+        return false;
+
+    return IsInSystemDirectory(modulePath);
+}
+} // namespace
 
 HMODULE LibraryLoadHooks::LoadLibraryCheckA(std::string libName, LPCSTR lpLibFullPath)
 {
@@ -86,6 +117,16 @@ HMODULE LibraryLoadHooks::LoadLibraryCheckW(std::wstring libName, LPCWSTR lpLibF
     if ((State::Instance().workingMode != WorkingMode::Dxgi || !State::Instance().skipDxgiLoadChecks) &&
         CheckDllNameW(&libName, &dllNamesW))
     {
+        // A load by system directory path wants the system dll. When the chained original is not the system one
+        // (DXVK's dxgi as dxgi-original.dll) serving Opti would hand it that original instead. The Vulkan loader
+        // enumerates adapters through system dxgi while DXVK creates its instance, so that re-enters DXVK and
+        // deadlocks.
+        if (IsInSystemDirectory(path) && !IsSystemModule(originalModule))
+        {
+            LOG_INFO("{} call, original is not the system dll, loading the system dll", libNameA);
+            return NtdllProxy::LoadLibraryExW_Ldr(libName.c_str(), NULL, 0);
+        }
+
         if (!State::Instance().ServeOriginal())
         {
             LOG_INFO("{} call, returning this dll!", libNameA);
@@ -181,6 +222,22 @@ HMODULE LibraryLoadHooks::LoadLibraryCheckW(std::wstring libName, LPCWSTR lpLibF
         }
 
         return dlssModule;
+    }
+
+    // sl.dlss_d.dll
+    if (shouldHookSl && (CheckDllNameW(&libName, &slDlssdNamesW) ||
+                         (normalizedPath.contains(L"\\versions\\") && normalizedPath.contains(L"\\sl_dlss_d_"))))
+    {
+        auto dlssdModule = NtdllProxy::LoadLibraryExW_Ldr(lpLibFullPath, NULL, 0);
+
+        std::scoped_lock lock(StreamlineHooks::mutexHookDlssd);
+
+        if (dlssdModule != nullptr)
+            StreamlineHooks::hookDlssd(dlssdModule);
+        else
+            LOG_ERROR("Trying to load dll as sl.dlss_d: {}", libNameA);
+
+        return dlssdModule;
     }
 
     // sl.dlss_g.dll
@@ -280,6 +337,12 @@ HMODULE LibraryLoadHooks::LoadLibraryCheckW(std::wstring libName, LPCWSTR lpLibF
     if (CheckDllNameW(&libName, &blockedDllNamesW))
     {
         LOG_DEBUG("Blocking dll: {}", wstring_to_string(libName));
+
+        // MacType injects through a global window hook, win32k retries the blocked load
+        // for every hooked message and that costs a lot of performance with high polling rate mice
+        if (normalizedPath.contains(L"mactype"))
+            macTypeRejections.fetch_add(1, std::memory_order_relaxed);
+
         return (HMODULE) 1337;
     }
     else if (Config::Instance()->DisableOverlays.value_or_default() && CheckDllNameW(&libName, &blockOverlayNamesW))
@@ -311,24 +374,40 @@ HMODULE LibraryLoadHooks::LoadLibraryCheckW(std::wstring libName, LPCWSTR lpLibF
 
         if (module != nullptr)
         {
-            if (DxgiProxy::Module() != nullptr)
+            // The Steam overlay Vulkan layer loads the overlay dll from inside vkCreateInstance. With DXVK's dxgi that
+            // instance creation runs inside a factory creation of this thread (the game, IdentifyGpu, Opti's factory
+            // hooks) and creating another factory there re-enters DXVK's instance creation and deadlocks.
+            if (State::Instance().creatingD3DDevice || State::Instance().creatingVulkanInstance)
+            {
+                LOG_DEBUG("Skipping CreateDxgiFactory methods for overlay, a D3D/DXGI/Vulkan creation is in progress");
+            }
+            else if (DxgiProxy::Module() != nullptr)
             {
                 LOG_INFO("Calling CreateDxgiFactory methods for overlay!");
                 IDXGIFactory* factory = nullptr;
                 IDXGIFactory1* factory1 = nullptr;
                 IDXGIFactory2* factory2 = nullptr;
 
-                auto ocResult = DxgiProxy::CreateDxgiFactory_()(__uuidof(factory), &factory);
+                // DXVK's dxgi creates a Vulkan instance here and the Steam overlay Vulkan layer loads the overlay
+                // dll again from inside it, re-entering DXVK's instance creation would deadlock
+                insideThisCode = true;
+                bool factoryCreated = false;
+
+                // As dxgi.dll these resolve to the original's unhooked exports. Mark the creation as Opti's own,
+                // otherwise the Vulkan hooks treat DXVK's instance and device as a Vulkan game's
+                ScopedCreatingD3DDevice creatingD3DDevice {};
+
+                auto ocResult = DxgiProxy::CreateDxgiFactory_Hooked()(__uuidof(factory), &factory);
                 LOG_DEBUG("CreateDxgiFactory result: {:X}", ocResult);
 
                 if (ocResult == S_OK && factory != nullptr)
                 {
-                    insideThisCode = true;
+                    factoryCreated = true;
                     LOG_DEBUG("CreateDxgiFactory ok");
                     factory->Release();
                 }
 
-                ocResult = DxgiProxy::CreateDxgiFactory1_()(__uuidof(factory1), &factory1);
+                ocResult = DxgiProxy::CreateDxgiFactory1_Hooked()(__uuidof(factory1), &factory1);
                 LOG_DEBUG("CreateDxgiFactory1 result: {:X}", ocResult);
 
                 if (ocResult == S_OK && factory1 != nullptr)
@@ -337,7 +416,7 @@ HMODULE LibraryLoadHooks::LoadLibraryCheckW(std::wstring libName, LPCWSTR lpLibF
                     factory1->Release();
                 }
 
-                ocResult = DxgiProxy::CreateDxgiFactory2_()(0, __uuidof(factory2), &factory2);
+                ocResult = DxgiProxy::CreateDxgiFactory2_Hooked()(0, __uuidof(factory2), &factory2);
                 LOG_DEBUG("CreateDxgiFactory2 result: {:X}", ocResult);
 
                 if (ocResult == S_OK && factory2 != nullptr)
@@ -345,6 +424,8 @@ HMODULE LibraryLoadHooks::LoadLibraryCheckW(std::wstring libName, LPCWSTR lpLibF
                     LOG_DEBUG("CreateDxgiFactory2 ok");
                     factory2->Release();
                 }
+
+                insideThisCode = factoryCreated;
             }
 
             return module;
@@ -1122,13 +1203,14 @@ void LibraryLoadHooks::CheckModulesInMemory()
 
     // try_lock: this runs on every load, including nested ones from threads already inside the loader.
     // A busy mutex means another thread is hooking that plugin, and the next call catches anything missed.
+    // Modules are looked up before locking, GetModuleHandle/GetModuleFileName can take the loader lock.
+    // The unlocked is*Hooked checks only skip the lookups, they are checked again under the lock.
+    if (!StreamlineHooks::isDlssHooked())
     {
-        std::unique_lock lock(StreamlineHooks::mutexHookDlss, std::try_to_lock);
-        if (lock.owns_lock() && !StreamlineHooks::isDlssHooked())
+        if (HMODULE slDlss = GetDllNameWModule(&slDlssNamesW))
         {
-            HMODULE slDlss = nullptr;
-            slDlss = GetDllNameWModule(&slDlssNamesW);
-            if (slDlss != nullptr)
+            std::unique_lock lock(StreamlineHooks::mutexHookDlss, std::try_to_lock);
+            if (lock.owns_lock() && !StreamlineHooks::isDlssHooked())
             {
                 LOG_DEBUG("sl.dlss.dll already in memory");
                 StreamlineHooks::hookDlss(slDlss);
@@ -1136,19 +1218,32 @@ void LibraryLoadHooks::CheckModulesInMemory()
         }
     }
 
-    // DLSS-G
+    if (!StreamlineHooks::isDlssdHooked())
     {
-        std::unique_lock lock1(StreamlineHooks::mutexHookDlssg, std::try_to_lock);
-        std::unique_lock lock2(StreamlineHooks::mutexHookLocalDlssg, std::try_to_lock);
-        if (lock1.owns_lock() && lock2.owns_lock() &&
-            (!StreamlineHooks::isDlssgHooked() || !StreamlineHooks::isLocalDlssgHooked()))
+        if (HMODULE slDlssd = GetDllNameWModule(&slDlssdNamesW))
         {
-            HMODULE slDlssg = GetDllNameWModule(&slDlssgNamesW);
-
-            if (slDlssg != nullptr && slDlssg != State::Instance().optiSlDLSSG)
+            std::unique_lock lock(StreamlineHooks::mutexHookDlssd, std::try_to_lock);
+            if (lock.owns_lock() && !StreamlineHooks::isDlssdHooked())
             {
-                const bool localDlssg = isLocalStreamlineModule(slDlssg);
+                LOG_DEBUG("sl.dlss_d.dll already in memory");
+                StreamlineHooks::hookDlssd(slDlssd);
+            }
+        }
+    }
 
+    // DLSS-G
+    if (!StreamlineHooks::isDlssgHooked() || !StreamlineHooks::isLocalDlssgHooked())
+    {
+        HMODULE slDlssg = GetDllNameWModule(&slDlssgNamesW);
+
+        if (slDlssg != nullptr && slDlssg != State::Instance().optiSlDLSSG)
+        {
+            const bool localDlssg = isLocalStreamlineModule(slDlssg);
+
+            std::unique_lock lock1(StreamlineHooks::mutexHookDlssg, std::try_to_lock);
+            std::unique_lock lock2(StreamlineHooks::mutexHookLocalDlssg, std::try_to_lock);
+            if (lock1.owns_lock() && lock2.owns_lock())
+            {
                 if (localDlssg && State::Instance().activeFgOutput == FGOutput::DLSSG)
                 {
                     if (!StreamlineHooks::isLocalDlssgHooked())
@@ -1167,17 +1262,18 @@ void LibraryLoadHooks::CheckModulesInMemory()
     }
 
     // Reflex
+    if (!StreamlineHooks::isReflexHooked())
     {
-        std::unique_lock lock(StreamlineHooks::mutexHookReflex, std::try_to_lock);
-        if (lock.owns_lock() && !StreamlineHooks::isReflexHooked())
+        HMODULE slReflex = GetDllNameWModule(&slReflexNamesW);
+
+        if (slReflex != nullptr && slReflex != State::Instance().optiSlReflex)
         {
-            HMODULE slReflex = GetDllNameWModule(&slReflexNamesW);
+            const bool localReflex = isLocalStreamlineModule(slReflex);
 
-            if (slReflex != nullptr && slReflex != State::Instance().optiSlReflex)
+            if (!localReflex || State::Instance().activeFgOutput != FGOutput::DLSSG)
             {
-                const bool localReflex = isLocalStreamlineModule(slReflex);
-
-                if (!localReflex || State::Instance().activeFgOutput != FGOutput::DLSSG)
+                std::unique_lock lock(StreamlineHooks::mutexHookReflex, std::try_to_lock);
+                if (lock.owns_lock() && !StreamlineHooks::isReflexHooked())
                 {
                     if (localReflex)
                         LOG_DEBUG("local sl.reflex.dll already in memory");
@@ -1191,17 +1287,18 @@ void LibraryLoadHooks::CheckModulesInMemory()
     }
 
     // PCL
+    if (!StreamlineHooks::isPclHooked())
     {
-        std::unique_lock lock(StreamlineHooks::mutexHookPcl, std::try_to_lock);
-        if (lock.owns_lock() && !StreamlineHooks::isPclHooked())
+        HMODULE slPcl = GetDllNameWModule(&slPclNamesW);
+
+        if (slPcl != nullptr && slPcl != State::Instance().optiSlPCL)
         {
-            HMODULE slPcl = GetDllNameWModule(&slPclNamesW);
+            const bool localPcl = isLocalStreamlineModule(slPcl);
 
-            if (slPcl != nullptr && slPcl != State::Instance().optiSlPCL)
+            if (!localPcl || State::Instance().activeFgOutput != FGOutput::DLSSG)
             {
-                const bool localPcl = isLocalStreamlineModule(slPcl);
-
-                if (!localPcl || State::Instance().activeFgOutput != FGOutput::DLSSG)
+                std::unique_lock lock(StreamlineHooks::mutexHookPcl, std::try_to_lock);
+                if (lock.owns_lock() && !StreamlineHooks::isPclHooked())
                 {
                     if (localPcl)
                         LOG_DEBUG("local sl.pcl.dll already in memory");
@@ -1214,13 +1311,14 @@ void LibraryLoadHooks::CheckModulesInMemory()
         }
     }
 
+    if (!StreamlineHooks::isCommonHooked())
     {
-        std::unique_lock lock(StreamlineHooks::mutexHookCommon, std::try_to_lock);
-        if (lock.owns_lock() && !StreamlineHooks::isCommonHooked())
+        HMODULE slCommon = GetDllNameWModule(&slCommonNamesW);
+
+        if (slCommon != nullptr && slCommon != State::Instance().optiSlCommon)
         {
-            HMODULE slCommon = nullptr;
-            slCommon = GetDllNameWModule(&slCommonNamesW);
-            if (slCommon != nullptr && slCommon != State::Instance().optiSlCommon)
+            std::unique_lock lock(StreamlineHooks::mutexHookCommon, std::try_to_lock);
+            if (lock.owns_lock() && !StreamlineHooks::isCommonHooked())
             {
                 LOG_DEBUG("sl.common.dll already in memory");
                 StreamlineHooks::hookCommon(slCommon);
